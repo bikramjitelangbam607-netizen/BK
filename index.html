@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Emberline · Online Co-op</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;color:#f8eedb;background:#121416;--amber:#ffc16b;--muted:#c7b9a9}
+*{box-sizing:border-box}body{margin:0}main{width:min(1120px,94vw);margin:auto;padding:36px 0}
+header{display:flex;justify-content:space-between;align-items:end;gap:20px;margin-bottom:20px}
+h1{font-size:clamp(34px,7vw,83px);line-height:.9;margin:0;font-weight:950;letter-spacing:-.08em;text-transform:uppercase}
+header p{color:var(--amber);font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase;margin:0 0 3px;text-align:right}
+.stage{position:relative;isolation:isolate;border:1px solid #634b40;border-radius:14px;overflow:hidden;background:#33212b}
+canvas{display:block;width:100%;aspect-ratio:2/1;image-rendering:pixelated}
+.overlay{position:absolute;inset:0;display:grid;place-items:center;background:#13101970;padding:12px}
+.panel{width:min(450px,100%);padding:clamp(12px,3vw,30px);background:#161519f2;border:1px solid #79584b;border-radius:13px;box-shadow:0 12px 60px #0009}
+h2{margin:0 0 6px;font-size:clamp(20px,4vw,36px);letter-spacing:-.05em}
+.panel p{margin:0 0 12px;color:var(--muted);font-size:14px}.row{display:flex;gap:8px;flex-wrap:wrap}
+button,input{font:inherit;border-radius:7px;padding:9px 12px;min-width:0}
+button{font-weight:800;cursor:pointer;border:1px solid transparent;background:var(--amber);color:#241707}
+button.secondary{color:#f5e6d3;background:#2b2427;border-color:#6f554b}
+button:disabled{opacity:.55;cursor:default}input{flex:1;background:#101015;color:#fff;border:1px solid #6f554b}
+label{font-size:12px;color:var(--muted);display:block;margin:13px 0 4px}.panel .status{margin:10px 0 0;color:#fbd096;overflow-wrap:anywhere}
+.meta{display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--muted);font-size:13px;margin-top:14px;flex-wrap:wrap}
+kbd{background:#292526;border:1px solid #5b4a44;border-radius:4px;padding:2px 6px;color:#fff}
+.touch{display:none;justify-content:space-between;margin-top:12px;touch-action:none}
+.touch button{min-width:58px;min-height:45px;touch-action:none;user-select:none}
+[hidden]{display:none!important}
+@media(pointer:coarse){.touch.active{display:flex}}
+@media(max-width:590px){main{padding-top:22px}canvas{min-height:320px;object-fit:cover}.stage.playing canvas{min-height:0;object-fit:contain}header p{font-size:10px}.meta{line-height:2}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Emberline</h1><p>Two-player online co-op</p></header>
+<div class="stage" id="stage">
+<canvas width="960" height="480" id="game" aria-label="Emberline game field"></canvas>
+<div class="overlay" id="overlay">
+<section class="panel" aria-labelledby="title">
+<h2 id="title">Cross the fireline</h2>
+<p id="brief">Fight through the refinery, take down the warden, and reach extraction together.</p>
+<div id="entry">
+<button id="create">Create private room</button>
+<form id="join"><label for="code">Room code</label><div class="row"><input id="code" maxlength="16" autocomplete="off" spellcheck="false" placeholder="Paste room code"><button class="secondary">Join</button></div></form>
+</div>
+<div id="room" hidden><div class="row"><button id="ready">Ready</button><button class="secondary" id="invite">Copy invite</button></div></div>
+<p class="status" id="status" role="status" hidden></p>
+</section>
+</div>
+</div>
+<div class="touch" id="touch" aria-label="Touch controls"><div class="row"><button data-key="1">◀</button><button data-key="2">▶</button></div><div class="row"><button data-key="4">Jump</button><button data-key="8">Fire</button></div></div>
+<div class="meta"><span><kbd>A</kbd> <kbd>D</kbd> Move &nbsp; <kbd>W</kbd> Jump &nbsp; <kbd>Space</kbd> Fire</span><button class="secondary" id="leave" hidden>Leave room</button></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const g=$('game').getContext('2d');
+let session, state, busy=false, joining=false, ready=false, camera=0, displayPhase='', error='';
+const keyboard=new Map(), touches=new Map();
+const flags={KeyA:1,ArrowLeft:1,KeyD:2,ArrowRight:2,KeyW:4,ArrowUp:4,Space:8};
+const colors=['#79e2dc','#ffc16b'];
+const inviteCode=new URL(location.href).searchParams.get('room');
+if(inviteCode) { $('code').value=inviteCode; $('title').textContent='Join your teammate'; }
+function status(text){$('status').textContent=text;$('status').hidden=!text}
+async function post(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
+  const data=await r.json();
+  if(!r.ok) throw Object.assign(Error(data.error),{status:r.status});
+  return data;
+}
+async function connect(code){
+  if(joining||session)return;
+  joining=true;
+  status('Connecting…');
+  try{
+    session=await post('/room',{code});
+    history.replaceState(null,'','?room='+session.code);
+    $('entry').hidden=true;
+    $('room').hidden=false;
+    $('leave').hidden=false;
+    status('');
+    sync();
+  }catch(e){status(e.message)}
+  finally{joining=false}
+}
+$('create').onclick=()=>connect('');
+$('join').onsubmit=e=>{e.preventDefault();const code=$('code').value.trim();if(code)connect(code);else status('Enter a room code first.')};
+$('ready').onclick=()=>{ready=true;sync()};
+$('invite').onclick=async()=>{
+  try { await navigator.clipboard.writeText(location.href); $('invite').textContent='Invite copied'; }
+  catch { prompt('Copy this room link',location.href); }
+};
+function exit(message){
+  session=state=undefined;
+  ready=false;error='';displayPhase='';camera=0;
+  keyboard.clear();touches.clear();
+  history.replaceState(null,'',location.pathname);
+  $('entry').hidden=false;$('room').hidden=true;$('leave').hidden=true;
+  $('overlay').hidden=false;$('stage').classList.remove('playing');$('touch').classList.remove('active');
+  $('title').textContent='Cross the fireline';$('brief').textContent='Fight through the refinery, take down the warden, and reach extraction together.';
+  status(message);
+}
+$('leave').onclick=()=>{
+  if(session)post('/leave',session).catch(()=>{});
+  exit('');
+};
+addEventListener('pagehide',()=>{
+  if(session)navigator.sendBeacon('/leave',JSON.stringify(session));
+});
+function updateUi(){
+  const playing=state.phase==='play'&&!error;
+  $('overlay').hidden=playing;
+  $('stage').classList.toggle('playing',playing);
+  $('touch').classList.toggle('active',playing);
+  if(state.phase!==displayPhase){$('invite').textContent='Copy invite';displayPhase=state.phase}
+  if(playing)return;
+  const own=state.players.find(p=>p.slot===session.slot);
+  const count=state.players.length;
+  $('title').textContent=error?'Reconnecting…':state.phase==='won'?'Extraction complete':state.phase==='lost'?'Squad down':'Private room';
+  $('brief').textContent=error?'Your room is held while the connection recovers.':state.phase==='lobby'?'Room '+session.code+' · '+count+'/2 players':'Ready up to play again.';
+  $('ready').disabled=!!own?.ready&&state.phase==='lobby'||!!error;
+  $('ready').textContent=$('ready').disabled?'Ready ✓':'Ready';
+  status(error|| (state.phase==='lobby' ? count===1?'Send your invite link to a friend.':'Both players must ready up.' : ''));
+}
+async function sync(){
+  if(!session||busy)return;
+  const active=session;
+  const wantsReady=ready;
+  ready=false;
+  busy=true;
+  try{
+    const keys=[...keyboard.values(),...touches.values()].reduce((mask,key)=>mask|key,0);
+    const next=await post('/sync',{code:active.code,token:active.token,keys,ready:wantsReady});
+    if(session===active){state=next;error='';updateUi()}
+  }catch(e){
+    if(session===active){
+      if(e.status===404)exit(e.message);
+      else{ready ||= wantsReady;error='Connection interrupted. Retrying…';if(state)updateUi();else status(error)}
+    }
+  }finally{busy=false}
+}
+setInterval(sync,48);
+addEventListener('keydown',e=>{if(state?.phase==='play'&&flags[e.code]&&e.target.tagName!=='INPUT'){e.preventDefault();keyboard.set(e.code,flags[e.code])}});
+addEventListener('keyup',e=>keyboard.delete(e.code));
+addEventListener('blur',()=>{keyboard.clear();touches.clear()});
+document.querySelectorAll('[data-key]').forEach(button=>{
+  button.onpointerdown=e=>{e.preventDefault();button.setPointerCapture(e.pointerId);touches.set(e.pointerId,Number(button.dataset.key))};
+  button.onpointerup=button.onpointercancel=button.onlostpointercapture=e=>touches.delete(e.pointerId);
+});
+function box(color,x,y,w,h){g.fillStyle=color;g.fillRect(Math.round(x),Math.round(y),w,h)}
+function landscape(offset){
+  const sky=g.createLinearGradient(0,0,0,410);
+  sky.addColorStop(0,'#241e34');sky.addColorStop(.5,'#68404b');sky.addColorStop(1,'#f19259');
+  g.fillStyle=sky;g.fillRect(0,0,960,480);
+  g.fillStyle='#ffbd78';g.beginPath();g.arc(726-offset*.05,174,62,0,Math.PI*2);g.fill();
+  for(let layer=0;layer<3;layer++){
+    const tint=['#78454a','#563b48','#372e3d'][layer];
+    const shift=offset*(.12+layer*.13);
+    for(let i=Math.floor(shift/73)-1;i<Math.floor(shift/73)+16;i++){
+      const x=i*73-shift,h=42+Math.abs((i*137+layer*79)%111);
+      const y=375-h+layer*13;
+      box(tint,x,y,63,h+46);
+      box(tint,x+12,y-14,37,18);
+      if(i%4===0){box(tint,x+27,y-64,9,67);box(tint,x+24,y-64,15,6)}
+      if(layer===2){for(let j=0;j<3;j++)box('#965d52',x+9+j*16,y+15,4,6)}
+    }
+  }
+  box('#33262e',0,400,960,80);box('#ad6650',0,400,960,5);box('#51343a',0,407,960,9);
+  for(let x=-(offset%48);x<960;x+=48){box('#68504b',x,426,31,2);box('#211e29',x+8,449,33,10)}
+  for(let i=0;i<30;i++){const x=((i*113-offset*.8)%960+960)%960;const y=167+(i*43)%225;box(i%3?'#b16e58':'#ffb765',x,y,2,2)}
+}
+function person(p,x){
+  if(!p.hp){box('#302a31',x-18,p.y-10,36,10);box(colors[p.slot],x-14,p.y-10,8,4);return}
+  if(p.guard && Math.floor(p.guard/4)%2)g.globalAlpha=.55;
+  const y=p.y;
+  box('#201f29',x-12,y-33,24,30);box(colors[p.slot],x-10,y-33,20,19);
+  box('#34323e',x-10,y-44,20,13);box('#f4d4ad',x-7,y-40,14,6);
+  box('#191923',x+p.dir*12-9,y-30,18,6);box('#ded2c7',x+p.dir*21-5,y-30,10,3);
+  box('#171a23',x-12,y-7,10,7);box('#171a23',x+2,y-7,10,7);
+  g.globalAlpha=1;
+}
+function paint(){
+  const own=state?.players.find(p=>p.slot===session?.slot);
+  const view=own?.hp?own:state?.players.find(p=>p.hp)||own;
+  if(view&&session)camera+=(Math.max(0,Math.min(session.width-960,view.x-430))-camera)*.15;
+  landscape(camera);
+  if(session&&state){
+    for(const [a,b,y] of session.platforms){box('#292631',a-camera,y,b-a,12);box('#a67560',a-camera,y,b-a,3);box('#42313a',a-camera+12,y+12,5,24);box('#42313a',b-camera-17,y+12,5,24)}
+    const gate=session.width-100-camera;
+    box('#20383a',gate-20,315,40,85);box('#79e2dc',gate-23,311,46,6);
+    g.font='bold 12px monospace';g.fillStyle='#b1f6e8';g.fillText('EXTRACT',gate-25,301);
+    state.enemies.forEach(e=>{
+      const x=e.x-camera,w=e.boss?59:27,h=e.boss?64:33;
+      box('#3b2734',x-w/2,e.y-h,w,h);box('#ba574f',x-w/2+3,e.y-h+6,w-6,h-17);
+      box('#ffc779',x-w/2+6,e.y-h+11,w-12,3);
+      if(e.boss){box('#311e29',x-30,e.y-h-12,60,4);box('#ff8777',x-30,e.y-h-12,60*e.hp/18,4)}
+    });
+    state.shots.forEach(s=>box(s.enemy?'#ff846d':'#ffdf8d',s.x-camera-5,s.y-2,s.enemy?7:14,4));
+    state.players.forEach(p=>person(p,p.x-camera));
+    if(state.phase==='play'){
+      box('#1c1925',16,14,233,38);
+      state.players.forEach(p=>{
+        const x=26+p.slot*113;
+        g.font='bold 12px monospace';g.fillStyle=colors[p.slot];g.fillText(p.slot===session.slot?'YOU':'PARTNER',x,29);
+        for(let n=0;n<6;n++)box(n<p.hp?colors[p.slot]:'#575058',x+n*13,35,10,6);
+      });
+      box('#1c1925',724,14,220,38);
+      g.fillStyle='#fff0cf';g.fillText(state.enemies.length?state.enemies.length+' HOSTILES REMAIN':'REACH EXTRACTION',740,38);
+    }
+  }
+  requestAnimationFrame(paint);
+}
+paint();
+</script>
+</body>
+</html>
